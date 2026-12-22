@@ -25,7 +25,10 @@ final class EndlessStaffView: NSView {
     }
 
     private struct StripNote {
+        let source: PracticeNoteSource
         let pitch: Int
+        /// Performance onset, used with source and pitch as the note identity.
+        var onset: Double
         /// wall-clock seconds at publication, the zero of this view's time
         let bornAt: Double
         /// wall-clock seconds when the key released, nil while sounding
@@ -47,16 +50,17 @@ final class EndlessStaffView: NSView {
     /// from it, so the running staff and the page a player prints agree.
     var framing: ScoreFraming? {
         didSet {
-            firstOnset = nil
-            lastMeasure = nil
+            // Framing is refreshed as inference settles. An equal refresh is
+            // not a new timeline and must not move the measure origin.
+            guard framing != oldValue else { return }
             needsDisplay = true
         }
     }
-    /// The performance time of the first note of this session, which is the
-    /// zero the measures are counted from.
-    private var firstOnset: Double?
-    /// The measure the strip has already opened a barline for.
-    private var lastMeasure: Int?
+    /// Measure origins are per producer: playback and live transcription do
+    /// not share a clock during play-along.
+    private var firstOnset: [PracticeNoteSource: Double] = [:]
+    /// The measure each producer has already opened a barline for.
+    private var lastMeasure: [PracticeNoteSource: Int] = [:]
     private var displayTimer: Timer?
     /// the lens hovers: the playhead warms up
     var nowLineHighlighted: Bool = false {
@@ -88,37 +92,89 @@ final class EndlessStaffView: NSView {
 
     // MARK: the pipeline feeds the strip
 
-    /// A note was confirmed: it engraved itself at the now line.
-    func noteStruck(pitch: Int, onset: Double) {
-        noteStruck(pitch: pitch, onset: onset, age: 0)
-    }
-
-    /// The same strike, placed `age` seconds back in the strip's past -
-    /// the shape a note has some time after the pipeline confirmed it.
-    func noteStruck(pitch: Int, onset: Double = 0, age: Double) {
+    /// A note was confirmed: it engraves itself at the now line. The source,
+    /// pitch and onset form its identity, so a refined attack is not a new
+    /// notehead and a playback release cannot dim a live transcription.
+    func noteStruck(
+        pitch: Int,
+        onset: Double = 0,
+        age: Double = 0,
+        source: PracticeNoteSource = .transcription
+    ) {
         guard (21...108).contains(pitch) else { return }
-        notes.append(StripNote(pitch: pitch, bornAt: CACurrentMediaTime() - age,
-                               releasedAt: nil, opensMeasure: opensMeasure(at: onset)))
+        if notes.contains(where: {
+            $0.source == source && $0.pitch == pitch
+                && abs($0.onset - onset) < 0.001 && $0.releasedAt == nil
+        }) {
+            return
+        }
+        let note = StripNote(
+            source: source,
+            pitch: pitch,
+            onset: onset,
+            bornAt: CACurrentMediaTime() - max(0, age),
+            releasedAt: nil,
+            opensMeasure: opensMeasure(at: onset, source: source)
+        )
+        // Keep the array oldest-first even when a delayed decode delivers an
+        // older attack after a newer one. The cleanup clock can then inspect
+        // only the front instead of scanning for the oldest note every tick.
+        if let index = notes.firstIndex(where: { $0.bornAt > note.bornAt }) {
+            notes.insert(note, at: index)
+        } else {
+            notes.append(note)
+        }
         startClock()
         needsDisplay = true
+    }
+
+    /// Refines an existing attack in place. If no matching attack is visible
+    /// (for example a continuation after a clear), it becomes a new strike.
+    func noteExtended(
+        _ event: NoteEvent,
+        source: PracticeNoteSource = .transcription,
+        replacingOnset: Double? = nil
+    ) {
+        let target = replacingOnset ?? event.onset
+        var bestIndex: Int?
+        var bestDistance = Double.infinity
+        for index in notes.indices where
+            notes[index].source == source && notes[index].pitch == event.pitch
+                && notes[index].releasedAt == nil {
+            let distance = abs(notes[index].onset - target)
+            if distance <= 0.30 && distance < bestDistance {
+                bestIndex = index
+                bestDistance = distance
+            }
+        }
+        if let bestIndex {
+            notes[bestIndex].onset = event.onset
+            needsDisplay = true
+            return
+        }
+        noteStruck(pitch: event.pitch, onset: event.onset, source: source)
     }
 
     /// Whether a strike is the first of a measure. Measures are counted in
     /// performance time from the first note of the session, at the tempo and
     /// meter the framing names: the same arithmetic the page is cut by.
-    private func opensMeasure(at onset: Double) -> Bool {
-        let secondsPerBar = measureSeconds
-        guard secondsPerBar > 0, onset.isFinite else { return false }
-        guard let origin = firstOnset else {
-            firstOnset = onset
-            lastMeasure = 0
+    private func opensMeasure(at onset: Double, source: PracticeNoteSource) -> Bool {
+        guard onset.isFinite else { return false }
+        // Remember the performance origin even before the first framing
+        // inference arrives. Otherwise the first eight notes are invisible to
+        // the measure arithmetic and the origin jumps to a later note.
+        guard let origin = firstOnset[source] else {
+            firstOnset[source] = onset
+            lastMeasure[source] = 0
             return true
         }
+        let secondsPerBar = measureSeconds
+        guard secondsPerBar > 0 else { return false }
         let measure = Int(floor((onset - origin) / secondsPerBar))
         // notes of one chord may report in any order: only a later measure
         // opens, so a bass note arriving after its treble does not open one
-        guard measure > (lastMeasure ?? 0) else { return false }
-        lastMeasure = measure
+        guard measure > (lastMeasure[source] ?? 0) else { return false }
+        lastMeasure[source] = measure
         return true
     }
 
@@ -129,25 +185,56 @@ final class EndlessStaffView: NSView {
         return beats * 60.0 / framing.beatsPerMinute
     }
 
-    /// The key rose: the note's ink settles into its released shade.
-    func noteReleased(pitch: Int) {
+    /// The key rose: only the matching attack's ink settles into its released
+    /// shade. `onset == nil` remains a convenience for offscreen probes.
+    func noteReleased(
+        pitch: Int,
+        onset: Double? = nil,
+        source: PracticeNoteSource = .transcription
+    ) {
         let stamp = CACurrentMediaTime()
-        for index in notes.indices.reversed() where notes[index].pitch == pitch && notes[index].releasedAt == nil {
-            notes[index].releasedAt = stamp
-            break
+        guard let onset else {
+            // Compatibility for offscreen probes: without an identity, use the
+            // newest unreleased note of this source and pitch.
+            for index in notes.indices.reversed() where
+                notes[index].source == source && notes[index].pitch == pitch
+                    && notes[index].releasedAt == nil {
+                notes[index].releasedAt = stamp
+                break
+            }
+            needsDisplay = true
+            return
+        }
+        var bestIndex: Int?
+        var bestDistance = Double.infinity
+        for index in notes.indices where
+            notes[index].source == source && notes[index].pitch == pitch
+                && notes[index].releasedAt == nil {
+            let distance = abs(notes[index].onset - onset)
+            if distance <= 0.30 && distance < bestDistance {
+                bestIndex = index
+                bestDistance = distance
+            }
+        }
+        if let bestIndex {
+            notes[bestIndex].releasedAt = stamp
         }
         needsDisplay = true
     }
 
     /// A new take begins: measures are counted from its first note again.
     func startTimeline() {
-        firstOnset = nil
-        lastMeasure = nil
+        firstOnset = [:]
+        lastMeasure = [:]
     }
 
-    /// The session ends: the strip becomes blank paper again.
+    /// The session ends: the strip becomes blank paper again and its animation
+    /// clock stops immediately instead of running until the next horizon.
     func clear() {
         notes = []
+        firstOnset = [:]
+        lastMeasure = [:]
+        stopClock()
         needsDisplay = true
     }
 
@@ -164,13 +251,16 @@ final class EndlessStaffView: NSView {
     }
 
     private func tick() {
-        needsDisplay = true
-        // let the clock rest once every note has drifted off the paper
-        let horizon = CACurrentMediaTime() - Double(bounds.width + 80) / Double(pixelsPerSecond)
-        if notes.last?.bornAt ?? 0 < horizon {
-            notes.removeAll { $0.bornAt < horizon }
-            if notes.isEmpty { stopClock() }
+        guard !notes.isEmpty else {
+            stopClock()
+            return
         }
+        needsDisplay = true
+        // Notes are oldest-first, so only the front can have drifted off.
+        let horizon = CACurrentMediaTime() - Double(bounds.width + 80) / Double(pixelsPerSecond)
+        let stale = notes.prefix { $0.bornAt < horizon }.count
+        if stale > 0 { notes.removeFirst(stale) }
+        if notes.isEmpty { stopClock() }
     }
 
     // MARK: drawing
@@ -437,6 +527,11 @@ final class EndlessStaffView: NSView {
         var origin = CGPoint.zero
         CTFontDrawGlyphs(font, &glyph, &origin, 1, cg)
         cg.restoreGState()
+    }
+
+    /// Read-only state for the offscreen synchronization probe.
+    var debugNotes: [(source: PracticeNoteSource, pitch: Int, onset: Double, released: Bool)] {
+        notes.map { ($0.source, $0.pitch, $0.onset, $0.releasedAt != nil) }
     }
 }
 

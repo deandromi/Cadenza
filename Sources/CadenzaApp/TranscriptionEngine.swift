@@ -27,11 +27,18 @@ final class TranscriptionEngine: ObservableObject {
     /// The most recent chord by onset, if any.
     @Published private(set) var currentChord: Chord?
     @Published private(set) var noteCount = 0
+    /// The single live snapshot behind the home screen's keys and staff.
+    /// Provisional attacks and decoded refinements both update this state.
+    @Published private(set) var soundingNotes: [NoteEvent] = []
 
-    /// Fired on the main actor for every emission from the streaming merge:
+    /// Fired on the main actor for every canonical emission from the live
+    /// note stream. Fast hints and decoded windows share this one outlet.
     /// fresh strikes as `.struck`, pedal-tail prolongations as `.extended`,
     /// releases as `.released` (carrying the note's sounding interval).
     var onNoteEvent: ((NoteEvent, NoteEventKind) -> Void)?
+    /// Capture ended for any reason, including the input watchdog. The shell
+    /// uses this to clear transient view state even when it did not press stop.
+    var onStop: (() -> Void)?
 
     /// Per-window trace of the pipeline. A session submits a window twice a
     /// second, so this is opt-in: CADENZA_DEBUG_ENGINE=1 turns it on.
@@ -39,20 +46,17 @@ final class TranscriptionEngine: ObservableObject {
 
     /// Windows skipped because the audio under them was silent.
     private var skippedWindows = 0
-    /// How long a guess may stand before it is let go: longer than the
-    /// decode's own latency, so a slow machine does not turn real notes into
-    /// phantoms, and short enough that a wrong one is not heard for long.
-    static let provisionalLife: Double = 3.0
+    /// Backstop for a guess that no decode ever covers. Normal rejection is
+    /// done against decoded window evidence, so a slow machine does not cut
+    /// off a real held note merely because its confirmation is late.
+    static let provisionalLife: Double = 8.0
     /// The tap's chunk. Small enough that a strike is not waiting for audio
     /// that has already been played, large enough that the callback stays
-    /// cheap: 1024 frames is 21 ms at 48 kHz.
+    /// cheap: 512 frames is about 11 ms at 48 kHz.
     static let tapBuffer: AVAudioFrameCount = 512
     /// How far behind the live edge a guess was when it left the detector.
     /// Debug only, but it is the number the whole path is judged by.
     private var instantDelays: [Double] = []
-    /// how many guesses the decode agreed with, and how many it let go
-    private var provisionalConfirmed = 0
-    private var provisionalExpired = 0
     /// Room floor for the silence skip: about -56 dBFS, under a piano's
     /// quietest note and above a quiet room's noise.
     static let silencePeak: Float = 0.0016
@@ -101,13 +105,15 @@ final class TranscriptionEngine: ObservableObject {
     /// wanted.
     private var instantReader: InstantStrikeReader?
     static let instantEnabled = ProcessInfo.processInfo.environment["CADENZA_INSTANT"] != "0"
-    /// The notes the instantaneous path has struck and the decode has not
-    /// answered yet, keyed by pitch: its guess at the onset, and when the
-    /// guess was made. A guess the decode never confirms is let go, so a
-    /// phantom cannot hang on the keyboard or in a DAW.
-    private var provisional: [Int: (onset: Double, at: Date)] = [:]
+    /// The one state machine shared by instantaneous hints and decoded
+    /// windows. It owns provisional entries, confirmation, refinement and
+    /// release; no consumer receives a separate detector-only event stream.
+    private var liveNotes = LiveNoteStream()
     /// when the current capture session began, for the silence watchdog
     private var captureStarted = Date()
+    /// Invalidates completions from every earlier capture, including decodes
+    /// that finish after stop or after a new session has started.
+    private var captureGeneration: UInt64 = 0
 
     enum EngineError: LocalizedError {
         case microphoneUnavailable
@@ -132,6 +138,8 @@ final class TranscriptionEngine: ObservableObject {
     /// file. A session starts its wav when the player asks for one.
     func start(tensorsDir: URL, modelURL: URL, recordSession: Bool = true) {
         guard !isRunning else { return }
+        captureGeneration += 1
+        let requestGeneration = captureGeneration
         recordsSession = recordSession
         // @Sendable: the answer arrives on a queue of Apple's choosing, and a
         // closure that inherited this type's main-actor isolation would trap
@@ -139,6 +147,7 @@ final class TranscriptionEngine: ObservableObject {
         AVAudioApplication.requestRecordPermission { @Sendable [weak self] granted in
             Task { @MainActor in
                 guard let self else { return }
+                guard self.captureGeneration == requestGeneration else { return }
                 print("[engine] microphone granted: \(granted)")
                 if granted {
                     self.beginCapture(tensorsDir: tensorsDir, modelURL: modelURL)
@@ -165,14 +174,19 @@ final class TranscriptionEngine: ObservableObject {
     }
 
     private func beginCapture(tensorsDir: URL, modelURL: URL) {
+        guard !isRunning else { return }
+        captureGeneration += 1
         print("[engine] begin capture: \(tensorsDir.path)")
         do {
             let modelURL = modelURL
             plan = .standard
             if decoders.isEmpty {
                 decoders = try Self.buildDecoders(tensorsDir: tensorsDir, modelURL: modelURL)
-                decoderBusy = Array(repeating: false, count: decoders.count)
             }
+            // A previous capture may have had decodes in flight. Its completion
+            // is generation-checked, and its busy flags must not leak into this
+            // capture's scheduler.
+            decoderBusy = Array(repeating: false, count: decoders.count)
             let input = audioEngine.inputNode
             Self.selectInputDevice(on: input)
             let format = input.outputFormat(forBus: 0)
@@ -195,10 +209,14 @@ final class TranscriptionEngine: ObservableObject {
             pendingWindows = [:]
             nextWindowToAbsorb = 0
             merge = StreamingMerge(symbolCount: WindowGeometry.symbols.count, plan: plan)
+            var liveOptions = LiveNoteStream.Options()
+            liveOptions.provisionalLife = Self.provisionalLife
+            liveNotes = LiveNoteStream(options: liveOptions)
             notes = []
             sheet = []
             currentChord = nil
             noteCount = 0
+            soundingNotes = []
             input.removeTap(onBus: 0)
             // 512 frames (11 ms at 48 kHz): the chunk is the first delay a
             // strike meets, because the ring only learns about audio when the
@@ -223,12 +241,15 @@ final class TranscriptionEngine: ObservableObject {
             if Self.instantEnabled {
                 // the same audio the model gets: tuning and gain already
                 // applied, at the ring's own rate
+                let generation = captureGeneration
                 let reader = InstantStrikeReader(tapState: tapState, rate: tapState.deviceRate()) { strikes in
-                    Task { @MainActor [weak self] in self?.heardInstantly(strikes) }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isRunning, self.captureGeneration == generation else { return }
+                        self.heardInstantly(strikes)
+                    }
                 }
                 reader.start()
                 instantReader = reader
-                provisional = [:]
             }
             tickTimer = Clock.every(0.1) { [weak self] in self?.tick() }
             levelTimer = Clock.every(0.5) { [weak self] in
@@ -266,35 +287,55 @@ final class TranscriptionEngine: ObservableObject {
         tapState.retroAudio(seconds: seconds)
     }
 
+    /// Raw-capture seconds corresponding to a note's normalized content time.
+    func rawSeconds(forContentSeconds seconds: Double) -> Double {
+        tapState.rawSeconds(forContentSeconds: seconds)
+    }
+
     /// The streaming wav the session that just stopped recorded into, at
     /// device rate. The app shell moves it into the session folder or
     /// deletes it; nil captures nothing.
     private(set) var lastRecording: (url: URL, rate: Double)?
 
     func stop() {
+        // Also invalidate a permission request that has not started capture yet.
+        captureGeneration += 1
         guard isRunning else { return }
+        pendingWindows = [:]
+        nextWindowToAbsorb = 0
+        decoderBusy = Array(repeating: false, count: decoders.count)
         instantReader?.stop()
         instantReader = nil
-        releaseProvisional()
         tickTimer?.invalidate()
         tickTimer = nil
         levelTimer?.invalidate()
         levelTimer = nil
         audioEngine.inputNode.removeTap(onBus: 0)
         audioEngine.stop()
+
+        // The merge and the fast path share one live state. Release confirmed
+        // notes through it as well as provisional ones, so every stop path
+        // leaves the keyboard, staff and MIDI source silent.
+        var emissions: [LiveNoteStream.Emission] = []
+        for emission in merge.releaseAll() {
+            emissions.append(contentsOf: liveNotes.applyDecoded(emission.event, kind: .released))
+        }
+        emissions.append(contentsOf: liveNotes.releaseAll())
+        publish(emissions)
         isRunning = false
         if Self.verbose {
-            print("[instant] \(provisionalConfirmed) guesses agreed with, \(provisionalExpired) taken back")
+            print("[instant] \(liveNotes.confirmedCount) guesses agreed with, \(liveNotes.rejectedCount) taken back")
         }
         if Self.verbose, skippedWindows > 0 {
             print("[engine] skipped \(skippedWindows) silent windows, no decode spent on them")
         }
         skippedWindows = 0
         lastRecording = takeRecording()
+        onStop?()
     }
 
     private func takeRecording() -> (url: URL, rate: Double)? {
-        let rate = tapState.deviceRate()
+        let rate = tapState.rawDeviceRate()
         guard let url = tapState.finishRecording() else { return nil }
         return (url, rate)
     }
@@ -319,81 +360,59 @@ final class TranscriptionEngine: ObservableObject {
         tapState.receivedSeconds()
     }
 
-    /// A strike was heard in the newest audio, before any window decoded it:
-    /// report it now so the keys, the staff and the MIDI output follow the
-    /// hand rather than the model. It stays provisional until a decode agrees
-    /// with it, or until it is too old to be believed.
+    /// A strike was heard in the newest audio, before any window decoded it.
+    /// It enters the same live stream as a decoded note; only that stream's
+    /// canonical emissions reach the keys, staff, MIDI and sheet.
     private func heardInstantly(_ strikes: [InstantOnsetDetector.Strike]) {
         guard isRunning else { return }
-        let edge = tapState.receivedSeconds() + Double(Self.tapBuffer) / tapState.deviceRate()
+        let edge = tapState.receivedSeconds()
+        let now = Date().timeIntervalSince1970
         for strike in strikes {
-            instantDelays.append(edge - strike.atSeconds)
+            instantDelays.append(max(0, edge - strike.atSeconds))
             if instantDelays.count > 40 { instantDelays.removeFirst() }
             if Self.verbose, instantDelays.count % 10 == 0 {
                 let sorted = instantDelays.sorted()
                 print(String(format: "[instant] guess lands %.0f ms behind the live edge (median of %d)",
                              sorted[sorted.count / 2] * 1000, sorted.count))
             }
-            guard provisional[strike.pitch] == nil else { continue }
-            provisional[strike.pitch] = (onset: strike.atSeconds, at: Date())
             let event = NoteEvent(pitch: strike.pitch,
                                   velocity: strike.velocity,
                                   onset: strike.atSeconds,
-                                  duration: Self.provisionalLife)
-            onNoteEvent?(event, .struck)
+                                  // Duration is unknown until the decode. The
+                                  // provisional lifetime is wall-clock expiry,
+                                  // not a musical length to put in history.
+                                  duration: WindowGeometry.minimumNoteDuration)
+            publish(liveNotes.instantStrike(event, at: now))
         }
     }
 
-    /// Whether a decoded strike has already been announced by the
-    /// instantaneous path: same key, close enough in time that it is the same
-    /// attack. The decode's note is what the file and the sheet are made of,
-    /// so it is still the one that lands in the history — only the second
-    /// announcement is dropped.
-    private func claimProvisional(_ event: NoteEvent) -> Bool {
-        for (pitch, guess) in provisional where pitch == event.pitch
-            && abs(guess.onset - event.onset) < 0.45 {
-            provisional.removeValue(forKey: pitch)
-            provisionalConfirmed += 1
-            return true
-        }
-        return false
-    }
-
-    /// The decode has spoken about the moment a guess belongs to, and did not
-    /// name that key: the guess was wrong, so it is taken back now rather than
-    /// left on a keyboard (or in a DAW) until it expires. The decode's word is
-    /// what the sheet and the file are made of, so a guess it does not confirm
-    /// is not worth defending.
-    private func settleProvisional(_ event: NoteEvent) {
-        for (pitch, guess) in provisional where abs(guess.onset - event.onset) < 0.30 {
-            provisional.removeValue(forKey: pitch)
-            provisionalExpired += 1
-            let released = NoteEvent(pitch: pitch, velocity: 64, onset: guess.onset,
-                                     duration: max(0.05, event.onset - guess.onset))
-            onNoteEvent?(released, .released)
-        }
-    }
-
-    /// Guesses the decode never confirmed are let go: the key lifts, the MIDI
-    /// note ends, and nothing else refers to them.
+    /// Guesses without decoded evidence are let go. Confirmed notes are not
+    /// expired here; their release belongs to the streaming merge.
     private func expireProvisional() {
-        guard !provisional.isEmpty else { return }
-        let now = Date()
-        for (pitch, guess) in provisional where now.timeIntervalSince(guess.at) > Self.provisionalLife {
-            provisional.removeValue(forKey: pitch)
-            let event = NoteEvent(pitch: pitch, velocity: 64, onset: guess.onset,
-                                  duration: Self.provisionalLife)
-            onNoteEvent?(event, .released)
-        }
+        publish(liveNotes.expire(at: Date().timeIntervalSince1970))
     }
 
-    private func releaseProvisional() {
-        for (pitch, guess) in provisional {
-            let event = NoteEvent(pitch: pitch, velocity: 64, onset: guess.onset,
-                                  duration: max(0.05, Date().timeIntervalSince(guess.at)))
-            onNoteEvent?(event, .released)
+    /// The only outlet for live note changes. Both input paths end here, and
+    /// the published snapshot is updated even when a transition emits nothing.
+    private func publish(_ emissions: [LiveNoteStream.Emission]) {
+        for emission in emissions {
+            let kind: NoteEventKind
+            switch emission.kind {
+            case .struck: kind = .struck
+            case .extended: kind = .extended
+            case .released: kind = .released
+            }
+            onNoteEvent?(emission.event, kind)
         }
-        provisional = [:]
+        soundingNotes = liveNotes.soundingNotes
+    }
+
+    private func liveKind(_ kind: StreamingMerge.Kind) -> LiveNoteStream.Kind {
+        switch kind {
+        case .struck: return .struck
+        case .extended: return .extended
+        case .released: return .released
+        }
     }
 
     /// One scheduled step: submit every window whose trailing edge has
@@ -430,7 +449,7 @@ final class TranscriptionEngine: ObservableObject {
             // the next window is cut in the same grid and keeps its history.
             if Self.skipsSilence, edge > plan.segmentSeconds + 0.5,
                tapState.recentPeak(seconds: plan.segmentSeconds) < Self.silencePeak,
-               !notes.contains(where: { $0.offset > edge - 2.0 }) {
+               !merge.hasLiveNote(endingAfter: edge - 2.0) {
                 // Only a window whose whole 16 s is silent is skipped, and
                 // only when nothing is still sounding: the merge carries note
                 // state from window to window, so cutting a decode out of the
@@ -443,7 +462,11 @@ final class TranscriptionEngine: ObservableObject {
                 print("[engine] window \(windowIndex) submitted on decoder \(slot), edge \(String(format: "%.2f", edge)) s, \(Int(received)) s captured so far")
             }
             decoderBusy[slot] = true
-            submitWindow(index: windowIndex, edge: edge, slot: slot)
+            guard submitWindow(index: windowIndex, edge: edge, slot: slot) else {
+                decoderBusy[slot] = false
+                nextEdge = edge + step
+                break
+            }
             windowIndex += 1
             nextEdge = edge + step
             guardCount += 1
@@ -476,17 +499,18 @@ final class TranscriptionEngine: ObservableObject {
         return built
     }
 
-    private func submitWindow(index: Int, edge: Double, slot: Int) {
-        guard decoders.indices.contains(slot) else { return }
+    @discardableResult
+    private func submitWindow(index: Int, edge: Double, slot: Int) -> Bool {
+        guard decoders.indices.contains(slot) else { return false }
         guard let deviceSamples = tapState.takeStreamWindow(edgeSeconds: edge) else {
-            nextEdge = min(nextEdge, tapState.receivedSeconds())
             decoderBusy[slot] = false
-            return
+            return false
         }
         let forcedStart = merge.forcedStart(for: edge - plan.segmentSeconds)
         let deviceRate = tapState.deviceRate()
         let decoder = decoders[slot]
         let plan = self.plan
+        let generation = captureGeneration
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let decodeStart = CACurrentMediaTime()
             let result = decoder.run(windowIndex: index, edgeSeconds: edge, samples: deviceSamples,
@@ -494,6 +518,11 @@ final class TranscriptionEngine: ObservableObject {
             let decodeWall = CACurrentMediaTime() - decodeStart
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                guard self.isRunning, self.captureGeneration == generation else {
+                    // The decode may finish, but its audio belongs to a capture
+                    // that has already stopped or been replaced.
+                    return
+                }
                 self.decoderBusy[slot] = false
                 self.lastDecodeWall = decodeWall
                 // the pacer reads what the pipeline is carrying, not what
@@ -501,44 +530,62 @@ final class TranscriptionEngine: ObservableObject {
                 self.pacer.record(wall: decodeWall,
                                   backlog: self.tapState.receivedSeconds() - self.absorbedEdge,
                                   decoders: self.decoderBusy.count)
-                if let result {
-                    self.pendingWindows[index] = result
-                    self.drainPending()
-                }
+                // A failed decode must not leave a hole in the in-order
+                // queue: later windows would otherwise wait forever. An empty
+                // result advances the chain without inventing notes.
+                let completed = result ?? WindowResult(
+                    windowIndex: index,
+                    beginSeconds: edge - plan.segmentSeconds,
+                    edgeSeconds: edge,
+                    events: [],
+                    lastP: [Int](repeating: 0, count: WindowGeometry.symbols.count),
+                    isDecodeFailure: true
+                )
+                self.pendingWindows[index] = completed
+                self.drainPending()
             }
         }
+        return true
     }
 
     /// Absorbs decoded windows in window order: the merge's anchors and
     /// live notes assume windows arrive the way they were cut, so a window
     /// that finished early waits for its predecessors in the pending buffer.
     private func drainPending() {
+        guard isRunning else { return }
         while let result = pendingWindows.removeValue(forKey: nextWindowToAbsorb) {
             absorbWindow(result)
             nextWindowToAbsorb += 1
         }
     }
 
-    /// Applies one decoded window: the streaming merge extends the history
-    /// and reports what is worth emitting live; the chord sheet recomputes
-    /// over the whole history.
+    /// Applies one decoded window to the merge and then to the same live
+    /// stream used by instantaneous attacks. State is updated before any
+    /// callback, so a consumer never reads the previous window's history.
     private func absorbWindow(_ result: WindowResult) {
+        var emissions: [LiveNoteStream.Emission] = []
         for emission in merge.absorb(result) {
-            let kind: NoteEventKind
-            switch emission.kind {
-            case .struck:
-                settleProvisional(emission.event)
-                kind = .struck
-                if claimProvisional(emission.event) { continue }
-            case .extended: kind = .extended
-            case .released: kind = .released
-            }
-            onNoteEvent?(emission.event, kind)
+            emissions.append(contentsOf: liveNotes.applyDecoded(
+                emission.event, kind: liveKind(emission.kind)
+            ))
         }
+        if !result.isDecodeFailure {
+            // Reconcile against all decoded evidence, not just merge emissions:
+            // a continuation or a second chord voice may have no new strike.
+            emissions.append(contentsOf: liveNotes.reconcile(
+                decoded: result.events.map(\.note),
+                windowBegin: result.beginSeconds,
+                windowEnd: result.edgeSeconds,
+                at: Date().timeIntervalSince1970
+            ))
+        }
+
         absorbedEdge = max(absorbedEdge, result.edgeSeconds)
-        notes = merge.notes
-        noteCount = merge.notes.count
+        let mergedNotes = merge.notes
+        notes = mergedNotes
+        noteCount = mergedNotes.count
         recomputeChords()
+        publish(emissions)
     }
 
     private func recomputeChords() {

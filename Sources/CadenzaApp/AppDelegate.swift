@@ -67,12 +67,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 if self.sessionStartedAt != nil { self.publisher.noteStruck(event) }
                 self.screen?.noteStruck(event)
             case .extended:
-                break
+                self.refineRecent(event)
+                self.screen?.noteExtended(event)
             case .released:
                 if self.sessionStartedAt != nil { self.publisher.noteReleased(event) }
                 self.screen?.noteReleased(event)
             }
-            self.sheetController?.sync(notes: self.engine.notes)
+        }
+        engine.onStop = { [weak self] in
+            self?.screen?.sessionStopped()
         }
 
         let size = NSSize(width: 1080, height: 720)
@@ -113,6 +116,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             .receive(on: RunLoop.main)
             .sink { [weak self] count in
                 self?.screen?.setNoteCount(count)
+            }
+            .store(in: &cancellables)
+
+        engine.$soundingNotes
+            .receive(on: RunLoop.main)
+            .sink { [weak self] notes in
+                self?.screen?.setTranscriptionSounding(notes)
+            }
+            .store(in: &cancellables)
+
+        // The sheet reads the same freshly absorbed history as the rest of
+        // the app. This is deliberately separate from the two-second framing
+        // throttle: notation must not wait for the next framing inference.
+        engine.$notes
+            .receive(on: RunLoop.main)
+            .sink { [weak self] notes in
+                self?.sheetController?.sync(notes: notes)
             }
             .store(in: &cancellables)
 
@@ -550,6 +570,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         recentNotes.removeAll { now.timeIntervalSince($0.at) > SettingsKeys.retroWindow + 10 }
     }
 
+    /// Replaces the provisional attack with its decoded refinement instead of
+    /// leaving a second placeholder in the rolling minute.
+    private func refineRecent(_ note: NoteEvent) {
+        guard SettingsKeys.keepRecentMinute else { return }
+        if let index = recentNotes.indices.reversed().first(where: { candidate in
+            recentNotes[candidate].note.pitch == note.pitch && abs(recentNotes[candidate].note.onset - note.onset) <= 0.30
+        }) {
+            recentNotes[index].note = note
+        } else {
+            rememberRecent(note)
+        }
+    }
+
     /// Keeps the last minute of playing as its own session without touching
     /// the one that is running: you play something worth keeping, press the
     /// button, and carry on.
@@ -589,9 +622,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         guard SettingsKeys.keepRecordedAudio,
               let captured = engine.retroAudio(seconds: SettingsKeys.retroWindow + 2),
               captured.rate > 0 else { return nil }
-        let start = max(0, Int(((first - captured.startSeconds) * captured.rate).rounded()))
+        // Notes live on the normalized content clock; the rolling buffer is
+        // raw microphone audio. Convert both ends before cutting when A4 is
+        // not 440, otherwise the kept audio drifts away from the notes.
+        let rawFirst = engine.rawSeconds(forContentSeconds: first)
+        let rawLength = engine.rawSeconds(forContentSeconds: length)
+        let start = max(0, Int(((rawFirst - captured.startSeconds) * captured.rate).rounded()))
         let end = min(captured.samples.count,
-                      Int(((first + length - captured.startSeconds) * captured.rate).rounded()))
+                      Int(((rawFirst + rawLength - captured.startSeconds) * captured.rate).rounded()))
         guard end > start + 1 else { return nil }
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("Cadenza kept minute.wav")
@@ -710,6 +748,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             }
             let begin = { [weak self] in
                 guard let self else { return }
+                // A take starts on blank paper, never with ambient notes or
+                // keys left over from the preceding capture.
+                self.screen?.sessionStopped()
                 self.engine.start(tensorsDir: assets.tensors, modelURL: assets.model,
                                   recordSession: true)
                 self.sessionStartedAt = Date()

@@ -85,6 +85,14 @@ struct StreamingMerge {
         return history[index]
     }
 
+    /// Whether any confirmed live note still reaches past `seconds`. This is
+    /// an active-note lookup, not a scan of the session's full history.
+    func hasLiveNote(endingAfter seconds: Double) -> Bool {
+        liveIndex.values.contains { index in
+            history.indices.contains(index) && history[index].offset > seconds
+        }
+    }
+
     /// Forced-start positions for a window beginning at `windowBegin`
     /// content seconds, in window-local frames.
     func forcedStart(for windowBegin: Double) -> [Int] {
@@ -103,30 +111,25 @@ struct StreamingMerge {
         var emissions: [Emission] = []
         let begin = result.beginSeconds
         coveredSeconds = begin + plan.segmentSeconds
+        if result.isDecodeFailure {
+            // Transport failure is not musical absence. Preserve anchors,
+            // live notes and vanish streaks so a later good window can continue.
+            return []
+        }
 
         for symbol in anchors.indices where symbol < result.lastP.count {
             if result.lastP[symbol] > 0 {
                 anchors[symbol] = begin + Double(result.lastP[symbol]) * plan.frameDuration
-            } else {
-                anchors[symbol] = 0
             }
+            // No observed offset is not a reset: the last committed anchor
+            // remains the forced-start boundary for the next window.
         }
 
         var seenLive = Set<Int>()
         for event in result.events {
-            var note = NoteEvent(
-                pitch: event.pitch,
-                velocity: event.velocity,
-                onset: max(event.onsetSeconds, 0),
-                duration: 0
-            )
-            let end = max(event.offsetSeconds, note.onset + 1e-8)
-            note.duration = end - note.onset
-            // The key came up earlier than the string stopped: the refiner
-            // stretches the *sound* to the pedal's release, and this keeps the
-            // release the model itself decoded, which is what a sheet writes.
-            note.keyDuration = max(WindowGeometry.minimumNoteDuration,
-                                   min(note.duration, event.keyOffsetSeconds - note.onset))
+            // The key came up earlier than the string stopped: the shared
+            // conversion keeps the model's key release and the pedal tail.
+            let note = event.note
 
             // noise-floor phantoms never become events
             let isStrikeCandidate = event.hasOnset && note.duration >= WindowGeometry.minimumNoteDuration
@@ -171,7 +174,8 @@ struct StreamingMerge {
             vanishStreak[pitch] = 0
         }
 
-        for (pitch, index) in liveIndex where !seenLive.contains(pitch) {
+        let absent = liveIndex.filter { pitch, _ in !seenLive.contains(pitch) }
+        for (pitch, index) in absent {
             vanishStreak[pitch, default: 0] += 1
             if vanishStreak[pitch] ?? 0 >= Self.vanishLimit, history.indices.contains(index) {
                 liveIndex[pitch] = nil
@@ -185,11 +189,12 @@ struct StreamingMerge {
 
     /// Releases every live note, for stop time.
     mutating func releaseAll() -> [Emission] {
+        let active = liveIndex.sorted { $0.key < $1.key }
         var emissions: [Emission] = []
-        for (pitch, index) in liveIndex where history.indices.contains(index) {
+        for (pitch, index) in active where history.indices.contains(index) {
             emissions.append(Emission(kind: .released, event: history[index]))
-            liveIndex[pitch] = nil
         }
+        liveIndex.removeAll()
         vanishStreak = [:]
         return emissions
     }

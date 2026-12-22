@@ -15,6 +15,15 @@ final class AudioTapState: @unchecked Sendable {
     private var plan: WindowPlan = .standard
     /// rms of the most recent tap buffer, read by the level timer on main
     private var latestLevel: Float = 0
+    /// Per-buffer peaks let the main thread answer silence questions without
+    /// scanning the whole ring while the realtime tap waits for this lock.
+    private struct PeakBucket {
+        let start: Int
+        let end: Int
+        let peak: Float
+    }
+    private var peakBuckets: [PeakBucket] = []
+    private var peakBucketStart = 0
     /// the streaming recording of the raw microphone; untouched by gain
     /// and tuning, so the .wav is the piano as it was heard
     private var recording: WavWriter.Sink?
@@ -27,12 +36,15 @@ final class AudioTapState: @unchecked Sendable {
     private var pitchRatio: Double = 1.0
     /// the user's input gain, folded into the model path at append
     private var gainValue: Float = 1.0
-    /// fractional raw-sample read head for the streaming pitch correction
-    private var readPos: Double = 0
-    /// the raw sample just before the current chunk, for interpolation
-    private var carry: Float = 0
-    /// total raw samples the correction has seen, so the read head can
-    /// address the global raw stream rather than one chunk
+    /// Absolute number of normalized samples produced. Every output sample is
+    /// addressed from this index, so fractional chunk lengths cannot accumulate
+    /// into a read-head drift.
+    private var modelSampleCount = 0
+    /// A few raw samples before the current chunk, enough for interpolation at
+    /// a chunk boundary. `stretchHistoryStart` is their absolute raw index.
+    private var stretchHistory: [Float] = []
+    private var stretchHistoryStart = 0
+    /// Total raw samples seen, the other side of the tuning conversion.
     private var rawConsumed = 0
     /// The raw last minute, kept while "keep the last minute" is on. Raw is
     /// what the kept take should sound like: no gain, no tuning stretch, the
@@ -47,20 +59,25 @@ final class AudioTapState: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         ring = []
+        peakBuckets = []
+        peakBucketStart = 0
+        latestLevel = 0
         rawRate = rate
         retroCap = retroSeconds > 0 ? Int(retroSeconds * rate) : 0
         retro = []
         retro.reserveCapacity(min(retroCap, Int(rate * 65)))
         ring.reserveCapacity(Int(plan.ringHistorySeconds * rate) + Self.trimSlack(rate: rate))
         ringStart = 0
-        // correcting a4 to 440 stretches the stream; content therefore
-        // ticks at deviceRate / stretch
+        // The append path already resamples the raw stream into a
+        // 440-referenced signal. Its samples still arrive at the device rate;
+        // relabelling them as rate / pitchRatio would correct the pitch twice.
         pitchRatio = tuningA4 > 0 ? tuningA4 / 440.0 : 1.0
         gainValue = gain
-        self.rate = rate / pitchRatio
+        self.rate = rate
         self.plan = plan
-        readPos = 0
-        carry = 0
+        modelSampleCount = 0
+        stretchHistory = []
+        stretchHistoryStart = 0
         rawConsumed = 0
     }
 
@@ -72,10 +89,12 @@ final class AudioTapState: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         recording?.close()
-        recording = WavWriter.Sink(url: url, rate: rate)
+        // The sink receives raw microphone samples, not the pitch-normalized
+        // model path, so its header must always use the raw device rate.
+        recording = WavWriter.Sink(url: url, rate: rawRate)
         // two seconds of slack: the drain runs twice a second, so this only
         // fills when the disk itself stalls
-        staging = [Float](repeating: 0, count: Int(rate * 2))
+        staging = [Float](repeating: 0, count: Int(rawRate * 2))
         stagedCount = 0
     }
 
@@ -129,43 +148,63 @@ final class AudioTapState: @unchecked Sendable {
     /// The capture path. Takes a pointer so the tap does not have to allocate
     /// an array per buffer on the audio thread.
     func append(_ samples: UnsafeBufferPointer<Float>) {
+        guard !samples.isEmpty else { return }
         lock.lock()
         defer { lock.unlock() }
-        // model path: the user's gain, and the tuning stretch that walks a
-        // stream tuned to a4 back onto 440; raw stays untouched for the wav
+        // Model path: gain and tuning are applied once. Output sample n is
+        // always raw sample n / pitchRatio in the absolute stream; only the
+        // four samples around a chunk boundary need to be remembered.
         var modelPath: [Float]? = nil
+        let chunkStart = rawConsumed
+        let chunkEnd = chunkStart + samples.count
         if pitchRatio != 1.0 || gainValue != 1.0 {
-            let chunkStart = rawConsumed
-            let count = samples.count
-            let outCount = Int((Double(count) * pitchRatio).rounded(.down))
+            // Do not emit an output whose interpolation needs a raw sample
+            // that has not arrived yet. This bound is computed from the total
+            // stream, never from a rounded per-chunk read head.
+            let availableEnd = Int((Double(chunkEnd - 1) * pitchRatio).rounded(.down)) + 1
+            let newModelSampleCount = max(modelSampleCount, availableEnd)
+            let outCount = max(0, newModelSampleCount - modelSampleCount)
             var out = [Float]()
-            out.reserveCapacity(outCount + 1)
-            for n in 0..<max(outCount, 1) {
-                // out[n] reads raw global position readPos + n / ratio,
-                // which inside this chunk is readPos - chunkStart ahead
-                let g = readPos + Double(n) / pitchRatio
-                let i = Int(g.rounded(.down))
-                let frac = g - Double(i)
-                let a = read(chunk: samples, chunkStart: chunkStart, index: i)
-                let b = read(chunk: samples, chunkStart: chunkStart, index: i + 1)
-                out.append((a + (b - a) * Float(frac)) * gainValue)
+            out.reserveCapacity(outCount)
+            for n in 0..<outCount {
+                let outputIndex = modelSampleCount + n
+                let position = Double(outputIndex) / pitchRatio
+                let left = Int(position.rounded(.down))
+                let fraction = position - Double(left)
+                let a = rawSample(at: left, chunk: samples, chunkStart: chunkStart)
+                let b = rawSample(at: left + 1, chunk: samples, chunkStart: chunkStart)
+                out.append((a + (b - a) * Float(fraction)) * gainValue)
             }
-            readPos += Double(max(outCount, 1)) / pitchRatio
-            carry = samples.last ?? 0
+            modelSampleCount = newModelSampleCount
             modelPath = out
+        } else {
+            modelSampleCount = chunkEnd
         }
-        rawConsumed += samples.count
+        rawConsumed = chunkEnd
+        if modelPath != nil {
+            updateStretchHistory(with: samples, rawEnd: chunkEnd)
+        }
         if retroCap > 0 {
             retro.append(contentsOf: samples)
             if retro.count > retroCap + Int(rawRate) {
                 retro.removeFirst(retro.count - retroCap)
             }
         }
+        let appendedCount: Int
         if let modelPath {
+            appendedCount = modelPath.count
             ring.append(contentsOf: modelPath)
         } else {
+            appendedCount = samples.count
             ring.append(contentsOf: samples)
         }
+        let bucketEnd = ringStart + ring.count
+        let bucketStart = bucketEnd - appendedCount
+        var bucketPeak: Float = 0
+        for index in (ring.count - appendedCount)..<ring.count {
+            bucketPeak = max(bucketPeak, abs(ring[index]))
+        }
+        peakBuckets.append(PeakBucket(start: bucketStart, end: bucketEnd, peak: bucketPeak))
         if recording != nil {
             // copy, never write: the drain moves it to the file
             let needed = stagedCount + samples.count
@@ -195,6 +234,7 @@ final class AudioTapState: @unchecked Sendable {
             ring.removeFirst(drop)
             ringStart += drop
         }
+        prunePeakBuckets(before: ringStart)
     }
 
     /// How much history may pile up above the cap before a trim pays for
@@ -203,13 +243,36 @@ final class AudioTapState: @unchecked Sendable {
         Int((rate * 4).rounded())
     }
 
-    /// Raw sample at global stream index `index` when the current chunk
-    /// starts at `chunkStart`: before the chunk the carry speaks, inside it
-    /// the buffer (clamped at its end).
-    private func read(chunk: UnsafeBufferPointer<Float>, chunkStart: Int, index: Int) -> Float {
+    /// Reads an absolute raw index from the current chunk or the small
+    /// boundary history. The final clamp is only for an exact endpoint whose
+    /// interpolation fraction is zero; normal output never reads ahead.
+    private func rawSample(
+        at index: Int, chunk: UnsafeBufferPointer<Float>, chunkStart: Int
+    ) -> Float {
         let local = index - chunkStart
-        if local < 0 { return carry }
-        return chunk[min(local, chunk.count - 1)]
+        if local >= 0 && local < chunk.count { return chunk[local] }
+        let historyIndex = index - stretchHistoryStart
+        if historyIndex >= 0 && historyIndex < stretchHistory.count {
+            return stretchHistory[historyIndex]
+        }
+        if local < 0 { return stretchHistory.first ?? chunk.first ?? 0 }
+        return chunk.last ?? stretchHistory.last ?? 0
+    }
+
+    /// Keeps just the raw samples needed by the next chunk's interpolation.
+    private func updateStretchHistory(
+        with samples: UnsafeBufferPointer<Float>, rawEnd: Int
+    ) {
+        let keep = 4
+        if samples.count >= keep {
+            stretchHistory = Array(samples[(samples.count - keep)..<samples.count])
+        } else {
+            var combined = stretchHistory
+            combined.append(contentsOf: samples)
+            if combined.count > keep { combined.removeFirst(combined.count - keep) }
+            stretchHistory = combined
+        }
+        stretchHistoryStart = rawEnd - stretchHistory.count
     }
 
     func currentLevel() -> Float {
@@ -224,23 +287,46 @@ final class AudioTapState: @unchecked Sendable {
     /// warm laptop and a cool one during a practice session.
     func recentPeak(seconds: Double) -> Float {
         lock.lock()
-        let rate = self.rate
-        let span = Int((seconds * rate).rounded())
+        defer { lock.unlock() }
+        let span = Int((max(0, seconds) * rate).rounded())
         let end = ringStart + ring.count
         let from = max(ringStart, end - span)
+        // Never prune to the caller's `from`: a short query must not discard
+        // buckets a later, longer query still needs. Append prunes only to
+        // ringStart, the actual retention boundary.
+        prunePeakBuckets(before: ringStart)
         var peak: Float = 0
-        if end > from {
-            let base = from - ringStart
-            ring.withUnsafeBufferPointer { buffer in
-                guard let start = buffer.baseAddress else { return }
-                for index in base..<buffer.count {
-                    let value = abs(start[index])
-                    if value > peak { peak = value }
+        guard peakBucketStart < peakBuckets.count else { return 0 }
+        for index in peakBucketStart..<peakBuckets.count {
+            let bucket = peakBuckets[index]
+            guard bucket.end > from, bucket.start < end else { continue }
+            if bucket.start >= from {
+                peak = max(peak, bucket.peak)
+            } else {
+                // Only the first, partially covered buffer needs a scalar
+                // read. All later buffers are represented by their maximum.
+                let lower = max(from, bucket.start, ringStart)
+                let upper = min(end, bucket.end)
+                for sample in lower..<upper {
+                    peak = max(peak, abs(ring[sample - ringStart]))
                 }
             }
         }
-        lock.unlock()
         return peak
+    }
+
+    /// Drops buckets that can no longer intersect the requested ring range.
+    /// Compaction is amortized; the audio callback never removes one element
+    /// at a time from the front of a large array.
+    private func prunePeakBuckets(before: Int) {
+        while peakBucketStart < peakBuckets.count,
+              peakBuckets[peakBucketStart].end <= before {
+            peakBucketStart += 1
+        }
+        if peakBucketStart >= 128 {
+            peakBuckets.removeFirst(peakBucketStart)
+            peakBucketStart = 0
+        }
     }
 
     /// The raw last `seconds` of capture, oldest first, with the content
@@ -267,6 +353,21 @@ final class AudioTapState: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return rate
+    }
+
+    /// The rate of the untouched microphone samples and of the WAV sink.
+    func rawDeviceRate() -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return rawRate
+    }
+
+    /// Converts a pitch-normalized content time back to the raw capture clock.
+    /// The sample-domain tuning stretch changes duration by `pitchRatio`.
+    func rawSeconds(forContentSeconds seconds: Double) -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return seconds / (pitchRatio > 0 ? pitchRatio : 1.0)
     }
 
     /// Returns the window `index`'s full content, or nil while not enough of

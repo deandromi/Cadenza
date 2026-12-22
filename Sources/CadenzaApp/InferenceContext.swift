@@ -119,6 +119,11 @@ final class InferenceContext: @unchecked Sendable {
         let context = UnsafeBufferPointer(
             start: contextArray.dataPointer.assumingMemoryBound(to: Float.self),
             count: contextArray.count)
+        // A wrong-tier or stale model must become a failed window, not an
+        // out-of-bounds access on a concurrent decode worker.
+        guard score.count >= t * t * symbolCount,
+              skip.count >= (t - 1) * symbolCount,
+              context.count >= symbolCount * t * 256 else { return nil }
         // A study knob, not a product setting: shifting every diagonal of the
         // score tensor moves the semi-CRF's own onset decision without
         // touching the model, which is exactly what a threshold study needs.
@@ -137,9 +142,10 @@ final class InferenceContext: @unchecked Sendable {
         // every symbol's suffix DP is independent: spread them over the cores
         var intervals = [[FrameInterval]](repeating: [], count: symbolCount)
         DispatchQueue.concurrentPerform(iterations: symbolCount) { symbol in
+            let start = forcedStartPos.indices.contains(symbol) ? forcedStartPos[symbol] : 0
             intervals[symbol] = SemiCRFDecoder.decodeSymbol(
                 score: score, skip: skip, T: t, P: symbolCount,
-                p: symbol, start: forcedStartPos[symbol])
+                p: symbol, start: max(0, start))
         }
         let crfWall = CACurrentMediaTime() - crfStart
 

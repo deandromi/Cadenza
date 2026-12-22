@@ -356,4 +356,140 @@ extension SmokeMain {
         let passed = abs(frames - expected) <= 4096 && peak > 8000 && retroPassed
         print(passed ? "record-probe PASSED" : "record-probe FAILED")
     }
+
+    /// Exercises the non-default tuning path and the cached peak queries
+    /// without a microphone. Run with `--tap-probe`.
+    static func runTapStateProbe() -> Bool {
+        var passed = true
+        func check(_ condition: Bool, _ label: String) {
+            if !condition {
+                passed = false
+                print("tap-probe FAILED: \(label)")
+            }
+        }
+
+        let rate = 48000.0
+        let tuning = 415.0
+        let seconds = 1.5
+        let total = Int(rate * seconds)
+        let tap = AudioTapState()
+        tap.reset(rate: rate, tuningA4: tuning)
+        let frequency = tuning
+        var fed = 0
+        while fed < total {
+            let count = min(512, total - fed)
+            var samples = [Float](repeating: 0, count: count)
+            for index in 0..<count {
+                let time = Double(fed + index) / rate
+                var value = 0.0
+                for harmonic in 1...6 {
+                    value += sin(2 * Double.pi * frequency * Double(harmonic) * time) / Double(harmonic)
+                }
+                let envelope = exp(-time / 1.2) * min(1.0, time / 0.004 + 0.02)
+                samples[index] = Float(0.22 * envelope * value)
+            }
+            tap.append(samples)
+            fed += count
+        }
+
+        let ratio = tuning / 440.0
+        check(abs(tap.deviceRate() - rate) < 0.001, "model samples keep the device rate")
+        check(abs(tap.rawDeviceRate() - rate) < 0.001, "raw samples keep the device rate")
+        let content = tap.receivedSeconds()
+        check(abs(content - seconds * ratio) < 0.03,
+              "content clock is stretched once (\(content) vs \(seconds * ratio))")
+        check(abs(tap.rawSeconds(forContentSeconds: content) - seconds) < 0.03,
+              "content time maps back to the raw clock")
+
+        let (modelSamples, _) = tap.samples(after: 0, limit: total * 2)
+        check(!modelSamples.isEmpty, "the normalized ring is readable")
+        for span in [0.01, 0.10, 0.50] {
+            let count = min(modelSamples.count, Int(span * tap.deviceRate()))
+            let expected = modelSamples.suffix(count).map { abs($0) }.max() ?? 0
+            let actual = tap.recentPeak(seconds: span)
+            print(String(format: "tap-probe peak %.2fs: cached %.6f brute %.6f", span, actual, expected))
+            check(abs(actual - expected) < 1e-6,
+                  "cached peak matches a brute-force scan at \(span)s")
+        }
+
+        let detector = InstantOnsetDetector(rate: tap.deviceRate())
+        var strikes: [InstantOnsetDetector.Strike] = []
+        var cursor = 0
+        while cursor < modelSamples.count && strikes.isEmpty {
+            let end = min(cursor + 512, modelSamples.count)
+            strikes.append(contentsOf: detector.push(
+                Array(modelSamples[cursor..<end]), startingAt: cursor
+            ))
+            cursor = end
+        }
+        check(strikes.contains { $0.pitch == 69 },
+              "415 Hz is normalized to A4 once, not twice: \(strikes.map(\.pitch))")
+
+        // Independent late-sample comparison: y[n] must be raw[n / ratio],
+        // with no accumulating chunk-rounding drift.
+        let driftRate = 48000.0
+        let driftRatio = 442.0 / 440.0
+        let driftCount = Int(2 * driftRate)
+        var raw = [Float]()
+        raw.reserveCapacity(driftCount)
+        for index in 0..<driftCount {
+            raw.append(Float(sin(2 * Double.pi * 442.0 * Double(index) / driftRate)))
+        }
+        let driftTap = AudioTapState()
+        driftTap.reset(rate: driftRate, tuningA4: 442.0)
+        for start in stride(from: 0, to: raw.count, by: 512) {
+            driftTap.append(Array(raw[start..<min(start + 512, raw.count)]))
+        }
+        let (normalized, _) = driftTap.samples(after: 0, limit: driftCount * 2)
+        var maxError: Float = 0
+        for index in max(0, normalized.count - 2048)..<normalized.count {
+            let position = Double(index) / driftRatio
+            let left = Int(position.rounded(.down))
+            guard left + 1 < raw.count else { continue }
+            let fraction = Float(position - Double(left))
+            let expected = raw[left] + (raw[left + 1] - raw[left]) * fraction
+            maxError = max(maxError, abs(normalized[index] - expected))
+        }
+        check(maxError < 0.0002,
+              "absolute tuning interpolation does not drift (max error \(maxError))")
+
+        let url = URL(fileURLWithPath: "/tmp/cadenza-tap-probe.wav")
+        try? FileManager.default.removeItem(at: url)
+        tap.startRecording(url: url)
+        tap.append([Float](repeating: 0, count: 512))
+        if let written = tap.finishRecording(), let data = try? Data(contentsOf: written) {
+            let bytes = [UInt8](data[24..<28])
+            let headerRate = UInt32(bytes[0]) | (UInt32(bytes[1]) << 8)
+                | (UInt32(bytes[2]) << 16) | (UInt32(bytes[3]) << 24)
+            check(headerRate == UInt32(rate), "WAV header uses the raw rate: \(headerRate)")
+        } else {
+            check(false, "the tuning probe writes a WAV")
+        }
+
+        // Force the ring through its trim boundary, then ask short before
+        // long. A short query must never discard history a later query needs.
+        let trimmed = AudioTapState()
+        let trimRate = 1000.0
+        trimmed.reset(rate: trimRate)
+        var sampleIndex = 0
+        for _ in 0..<80 {
+            var chunk = [Float](repeating: 0, count: 512)
+            for index in chunk.indices {
+                chunk[index] = Float(((sampleIndex * 37) % 101) - 50) / 50.0
+                sampleIndex += 1
+            }
+            trimmed.append(chunk)
+        }
+        let (retained, _) = trimmed.samples(after: 0, limit: 100_000)
+        for span in [0.01, 0.10, 1.0, 40.0] {
+            let count = min(retained.count, Int(span * trimmed.deviceRate()))
+            let expected = retained.suffix(count).map { abs($0) }.max() ?? 0
+            let actual = trimmed.recentPeak(seconds: span)
+            check(abs(actual - expected) < 1e-6,
+                  "trimmed ring peak matches at \(span)s (\(actual) vs \(expected))")
+        }
+
+        print(passed ? "tap-probe PASSED" : "tap-probe FAILED")
+        return passed
+    }
 }

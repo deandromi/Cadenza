@@ -99,7 +99,9 @@ final class KeybedView: NSView {
     }
 
     func releaseAll() {
-        for pitch in glowTarget.keys { glowTarget[pitch] = 0 }
+        let pitches = Set(glowTarget.keys).union(glow.keys)
+        guard !pitches.isEmpty else { return }
+        for pitch in pitches { glowTarget[pitch] = 0 }
         startGlowTimer()
     }
 
@@ -113,21 +115,30 @@ final class KeybedView: NSView {
     }
 
     private func advanceGlow() {
-        var settled = true
-        for (pitch, target) in glowTarget {
+        var moving = false
+        var changed = false
+        // Iterate over a snapshot: reaching a release removes its target from
+        // glowTarget, which must not mutate the collection being enumerated.
+        let targets = glowTarget
+        for (pitch, target) in targets {
             let current = glow[pitch] ?? 0
             let rate = target > current ? Self.attack : Self.release
             let next = current + (target - current) * rate
+            if abs(next - current) > 0.0001 { changed = true }
             if abs(next - target) < 0.008 {
-                glow[pitch] = target > 0 ? target : nil
-                if target == 0 { glowTarget[pitch] = nil }
+                if target > 0 {
+                    glow[pitch] = target
+                } else {
+                    glow[pitch] = nil
+                    glowTarget[pitch] = nil
+                }
             } else {
                 glow[pitch] = next
-                settled = false
+                moving = true
             }
         }
-        needsDisplay = true
-        if settled || glowTarget.isEmpty {
+        if changed { needsDisplay = true }
+        if !moving || glowTarget.isEmpty {
             glowTimer?.invalidate()
             glowTimer = nil
         }

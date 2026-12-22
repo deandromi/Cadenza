@@ -39,7 +39,9 @@ final class InstantStrikeReader: @unchecked Sendable {
         let (samples, end) = tapState.samples(after: cursor)
         cursor = end
         guard !samples.isEmpty else { return }
-        let strikes = detector.push(samples)
+        // `end` and the slice length give the absolute ring index of the
+        // first sample, even when the ring trimmed older audio since poll.
+        let strikes = detector.push(samples, startingAt: end - samples.count)
         if !strikes.isEmpty { onStrikes(strikes) }
     }
 

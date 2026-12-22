@@ -1,6 +1,13 @@
 import AppKit
 import CadenzaCore
 
+/// The producer of a note shown on the practice screen. Playback and live
+/// transcription may hold the same pitch at once; their releases must not
+/// cancel one another.
+enum PracticeNoteSource: Sendable, Hashable {
+    case transcription, playback
+}
+
 /// The real practice screen: the approved draft's composition, driven by the
 /// transcription engine instead of the gallery's simulated clock. The
 /// endless measure runs its notation across the middle of the paper - fresh
@@ -43,8 +50,21 @@ final class PracticeScreenView: NSView {
 
     // MARK: session state
 
-    /// pitches sounding right now, from the engine's note events
-    private var soundingPitches: Set<Int> = []
+    private struct NoteIdentity: Hashable {
+        let source: PracticeNoteSource
+        let pitch: Int
+        let onset: Double
+    }
+
+    /// Active notes keyed by producer and attack, never by pitch alone.
+    private var activeNotes: [NoteIdentity: NoteEvent] = [:]
+    /// The engine's single live snapshot drives the transcription keys. The
+    /// event identities above still drive notation history and exact releases.
+    private var transcriptionNotes: [NoteEvent] = []
+    private var litPitches: Set<Int> = []
+    private var soundingPitches: Set<Int> {
+        Set(activeNotes.values.map(\.pitch)).union(transcriptionNotes.map(\.pitch))
+    }
     private var noteCount = 0
     private var inputLevel = 0.0
     /// the whisper next to the wordmark: an error, a save, a take
@@ -162,19 +182,67 @@ final class PracticeScreenView: NSView {
     // MARK: engine events
 
     /// A note begins sounding: light the key, engrave it at the now line.
-    func noteStruck(_ event: NoteEvent) {
-        soundingPitches.insert(event.pitch)
-        keybed.press(pitch: event.pitch, velocity: event.velocity)
-        staffLens.stripView.noteStruck(pitch: event.pitch, onset: event.onset)
+    func noteStruck(_ event: NoteEvent, source: PracticeNoteSource = .transcription) {
+        if let existing = matchingIdentity(for: event, source: source, tolerance: 0.001) {
+            activeNotes[existing] = event
+            staffLens.stripView.noteExtended(
+                event, source: source, replacingOnset: existing.onset
+            )
+            syncKeybed()
+            refresh()
+            return
+        }
+        let identity = NoteIdentity(source: source, pitch: event.pitch, onset: event.onset)
+        activeNotes[identity] = event
+        staffLens.stripView.noteStruck(pitch: event.pitch, onset: event.onset, source: source)
+        syncKeybed()
         refresh()
     }
 
-    /// A note stops sounding: hand its notation back to the ink.
-    func noteReleased(_ event: NoteEvent) {
-        soundingPitches.remove(event.pitch)
-        keybed.release(pitch: event.pitch)
-        staffLens.stripView.noteReleased(pitch: event.pitch)
+    /// A decode refined an attack that is already on screen. Update that
+    /// note's identity and duration without adding a second notehead.
+    func noteExtended(_ event: NoteEvent, source: PracticeNoteSource = .transcription) {
+        guard let existing = matchingIdentity(for: event, source: source, tolerance: 0.30) else {
+            noteStruck(event, source: source)
+            return
+        }
+        activeNotes.removeValue(forKey: existing)
+        let updated = NoteIdentity(source: source, pitch: event.pitch, onset: event.onset)
+        activeNotes[updated] = event
+        staffLens.stripView.noteExtended(
+            event, source: source, replacingOnset: existing.onset
+        )
+        syncKeybed()
         refresh()
+    }
+
+    /// A note stops sounding: release only the matching attack, and lift the
+    /// key only when no other producer still holds that pitch.
+    func noteReleased(_ event: NoteEvent, source: PracticeNoteSource = .transcription) {
+        guard let existing = matchingIdentity(for: event, source: source, tolerance: 0.30) else {
+            return
+        }
+        activeNotes.removeValue(forKey: existing)
+        staffLens.stripView.noteReleased(
+            pitch: existing.pitch, onset: existing.onset, source: source
+        )
+        syncKeybed()
+        refresh()
+    }
+
+    private func matchingIdentity(
+        for event: NoteEvent, source: PracticeNoteSource, tolerance: Double
+    ) -> NoteIdentity? {
+        let candidates = activeNotes.keys.filter {
+            $0.source == source && $0.pitch == event.pitch
+                && abs($0.onset - event.onset) <= tolerance
+        }
+        if let exact = candidates.first(where: { $0.onset == event.onset }) {
+            return exact
+        }
+        return candidates.min {
+            abs($0.onset - event.onset) < abs($1.onset - event.onset)
+        }
     }
 
     /// The framing the page will be cut by, handed to the running staff so
@@ -213,6 +281,28 @@ final class PracticeScreenView: NSView {
         refresh()
     }
 
+    /// The engine's canonical live snapshot. This is the authority for the
+    /// transcription keys; playback keys are unioned in `syncKeybed()`.
+    func setTranscriptionSounding(_ notes: [NoteEvent]) {
+        // The snapshot is authoritative if an event was missed. Remove only
+        // stale transcription identities; playback and same-pitch notes from
+        // the other producer are deliberately left untouched.
+        let stale = activeNotes.filter { identity, _ in
+            identity.source == .transcription && !notes.contains { note in
+                note.pitch == identity.pitch && abs(note.onset - identity.onset) <= 0.30
+            }
+        }
+        for (identity, _) in stale {
+            activeNotes.removeValue(forKey: identity)
+            staffLens.stripView.noteReleased(
+                pitch: identity.pitch, onset: identity.onset, source: identity.source
+            )
+        }
+        transcriptionNotes = notes
+        syncKeybed()
+        refresh()
+    }
+
     func setNoteCount(_ count: Int) {
         noteCount = count
         refresh()
@@ -238,6 +328,13 @@ final class PracticeScreenView: NSView {
 
     /// Listening began: the session clock runs.
     func sessionStarted() {
+        if sessionStart == nil {
+            activeNotes.removeAll()
+            transcriptionNotes = []
+            litPitches = []
+            keybed.releaseAll()
+            staffLens.stripView.clear()
+        }
         sessionStart = Date()
         sessionSeconds = 0
         staffLens.stripView.startTimeline()
@@ -252,7 +349,9 @@ final class PracticeScreenView: NSView {
         clockTimer?.invalidate()
         clockTimer = nil
         sessionStart = nil
-        soundingPitches = []
+        activeNotes.removeAll()
+        transcriptionNotes = []
+        litPitches = []
         keybed.releaseAll()
         staffLens.stripView.clear()
         refresh()
@@ -264,6 +363,23 @@ final class PracticeScreenView: NSView {
         guard let sessionStart else { return }
         sessionSeconds = Date().timeIntervalSince(sessionStart)
         refresh()
+    }
+
+    /// Reconciles the physical keys with the active identities and the engine
+    /// snapshot. A pitch stays lit while either source
+    /// holds it, and disappears as soon as neither does.
+    private func syncKeybed() {
+        let desired = soundingPitches
+        for pitch in desired.subtracting(litPitches) {
+            let velocity = transcriptionNotes.first(where: { $0.pitch == pitch })?.velocity
+                ?? activeNotes.first(where: { $0.key.pitch == pitch })?.value.velocity
+                ?? 96
+            keybed.press(pitch: pitch, velocity: velocity)
+        }
+        for pitch in litPitches.subtracting(desired) {
+            keybed.release(pitch: pitch)
+        }
+        litPitches = desired
     }
 
     /// The panel reads the whole session state each time any of it moves.
@@ -283,6 +399,12 @@ final class PracticeScreenView: NSView {
     }
 
     // MARK: shot diagnostics
+
+    var debugActiveNotes: [NoteEvent] { Array(activeNotes.values) }
+    var debugLitPitches: Set<Int> { litPitches }
+    var debugStaffNotes: [(source: PracticeNoteSource, pitch: Int, onset: Double, released: Bool)] {
+        staffLens.stripView.debugNotes
+    }
 
     /// Rectangles where the practice screen's ink should reach the screen,
     /// for the gallery's live capture report.

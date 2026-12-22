@@ -436,12 +436,14 @@ restruckKeys: do {
     // A pedal-held note outliving its own re-strike ends where the key is
     // struck again: the second attack is proof the first key came up.
     let outlives = [
-        NoteEvent(pitch: 60, velocity: 70, onset: 0.0, duration: 5.0),
+        NoteEvent(pitch: 60, velocity: 70, onset: 0.0, duration: 5.0, keyDuration: 4.0),
         NoteEvent(pitch: 60, velocity: 80, onset: 1.0, duration: 0.5)
     ]
     let clipped = RestruckKeys.clip(outlives)
     expect(abs(clipped[0].duration - 1.0) < 0.001,
            "a note ends where its own key is struck again, got \(clipped[0].duration)")
+    expect(clipped[0].keyDuration <= clipped[0].duration,
+           "clipping a pedalled note also clamps its key duration")
     expect(clipped[1].duration == 0.5, "the re-strike keeps its own length")
     expect(clipped.count == 2, "clipping never drops a strike")
 
@@ -2105,6 +2107,11 @@ do {
 
     let high = strikes(in: tone([72], seconds: 1.0))
     expect(high.first?.pitch == 72, "a lone C5 is a strike on 72: \(high.map(\.pitch))")
+    for pitch in [96, 100, 103] {
+        let top = strikes(in: tone([pitch], seconds: 1.2))
+        expect(top.first?.pitch == pitch,
+               "the top of the supported keyboard is audible at \(pitch): \(top.map(\.pitch))")
+    }
 
     // Two attacks, one after the other, in the order they were played.
     var sequence = tone([60], seconds: 0.5)
@@ -2117,6 +2124,147 @@ do {
     expect(order.firstIndex(of: 60).map { first in
         order.firstIndex(of: 72).map { $0 > first } ?? false
     } ?? false, "the later note comes later: \(order)")
+}
+
+do {
+    let frameCount = 4
+    let symbolCount = 3
+    let zeroScore = [Float](repeating: 0, count: frameCount * frameCount * symbolCount)
+    let zeroSkip = [Float](repeating: 0, count: (frameCount - 1) * symbolCount)
+    let decoded = SemiCRFDecoder.decode(
+        score: zeroScore, skip: zeroSkip,
+        frameCount: frameCount, symbolCount: symbolCount, forcedStartPos: [0]
+    )
+    expect(decoded.count == symbolCount,
+           "a short forced-start array falls back instead of trapping")
+    let negative = SemiCRFDecoder.decode(
+        score: zeroScore, skip: zeroSkip,
+        frameCount: frameCount, symbolCount: symbolCount, forcedStartPos: [-4]
+    )
+    expect(negative.count == symbolCount,
+           "a negative forced start is clamped instead of trapping")
+    let invalid = SemiCRFDecoder.decode(
+        score: [0], skip: [], frameCount: frameCount, symbolCount: symbolCount
+    )
+    expect(invalid.count == symbolCount && invalid.allSatisfy { $0.isEmpty },
+           "an invalid tensor shape returns empty intervals instead of trapping")
+    let invalidSymbol = SemiCRFDecoder.decodeSymbol(
+        score: zeroScore, skip: zeroSkip, T: frameCount, P: symbolCount, p: 99, start: 0
+    )
+    expect(invalidSymbol.isEmpty, "an invalid symbol index returns no intervals")
+}
+
+// MARK: absolute detector time survives a ring offset
+
+do {
+    let rate = 44100.0
+    let offset = Int(40 * rate)
+    let count = Int(1.2 * rate)
+    var samples = [Float](repeating: 0, count: count)
+    let frequency = 440.0 * pow(2.0, Double(60 - 69) / 12.0)
+    for index in 0..<count {
+        let time = Double(index) / rate
+        var value = 0.0
+        for harmonic in 1...6 {
+            value += sin(2.0 * Double.pi * frequency * Double(harmonic) * time) / Double(harmonic)
+        }
+        let envelope = exp(-time / 1.2) * min(1.0, time / 0.004 + 0.02)
+        samples[index] = Float(0.22 * envelope * value)
+    }
+    let detector = InstantOnsetDetector(rate: rate)
+    var found: [InstantOnsetDetector.Strike] = []
+    var fed = 0
+    while fed < samples.count && found.isEmpty {
+        let end = min(fed + 512, samples.count)
+        found.append(contentsOf: detector.push(
+            Array(samples[fed..<end]), startingAt: offset + fed
+        ))
+        fed = end
+    }
+    expect(found.first?.pitch == 60,
+           "an offset ring still names the attacked pitch: \(found.map(\.pitch))")
+    expect(abs((found.first?.atSeconds ?? 0) - 40.0) < 0.20,
+           "an offset ring keeps absolute strike time: \(found.first?.atSeconds ?? -1)")
+}
+
+// MARK: one live-note stream for fast hints and decoded notes
+
+do {
+    func note(_ pitch: Int, _ onset: Double, _ duration: Double = 1.0) -> NoteEvent {
+        NoteEvent(pitch: pitch, velocity: 80, onset: onset, duration: duration)
+    }
+    func kinds(_ emissions: [LiveNoteStream.Emission]) -> [LiveNoteStream.Kind] {
+        emissions.map(\.kind)
+    }
+    var options = LiveNoteStream.Options()
+    options.rejectionDelay = 0
+
+    // A decoded confirmation refines the early attack; it is not a second
+    // strike followed by a release and another strike.
+    var stream = LiveNoteStream(options: options)
+    let early = stream.instantStrike(note(60, 1.0, 8.0), at: 10.0)
+    expect(kinds(early) == [.struck], "a fast attack enters the single live stream")
+    let confirmed = stream.applyDecoded(note(60, 1.08, 0.7), kind: .struck)
+    expect(kinds(confirmed) == [.extended],
+           "decoding confirms the same attack without a duplicate strike: \(kinds(confirmed))")
+    expect(stream.soundingNotes.count == 1 && stream.confirmedCount == 1,
+           "confirmation leaves one sounding note")
+    let released = stream.applyDecoded(note(60, 1.08, 0.7), kind: .released)
+    expect(kinds(released) == [.released] && stream.soundingNotes.isEmpty,
+           "the decoded release closes that same note")
+
+    // Absence of one chord voice is not evidence against every other voice.
+    stream = LiveNoteStream(options: options)
+    _ = stream.instantStrike(note(60, 1.0, 8.0), at: 10.0)
+    _ = stream.instantStrike(note(61, 1.0, 8.0), at: 10.0)
+    let reconciled = stream.reconcile(
+        decoded: [note(60, 1.05)], windowBegin: 0, windowEnd: 2, at: 10.5
+    )
+    expect(reconciled.contains { $0.kind == .released && $0.event.pitch == 61 },
+           "an unsupported guess is rejected")
+    expect(!reconciled.contains { $0.kind == .released && $0.event.pitch == 60 },
+           "a decoded chord voice is not rejected by another voice")
+    expect(stream.soundingNotes.map(\.pitch) == [60],
+           "reconciliation keeps the confirmed voice and removes only the phantom")
+
+    // A repeated key is not swallowed while its first guess is provisional.
+    stream = LiveNoteStream(options: options)
+    _ = stream.instantStrike(note(60, 1.0, 8.0), at: 10.0)
+    let repeated = stream.instantStrike(note(60, 1.2, 8.0), at: 10.2)
+    expect(kinds(repeated) == [.released, .struck],
+           "a same-pitch re-strike replaces the old guess explicitly")
+    expect(stream.soundingNotes.first?.onset == 1.2,
+           "the newest same-pitch attack is the active one")
+
+    // A late release for an older attack cannot lift a newer attack.
+    stream = LiveNoteStream(options: options)
+    _ = stream.applyDecoded(note(60, 1.0), kind: .struck)
+    _ = stream.applyDecoded(note(60, 1.0), kind: .released)
+    _ = stream.applyDecoded(note(60, 1.2), kind: .struck)
+    let stale = stream.applyDecoded(note(60, 1.0), kind: .released)
+    expect(stale.isEmpty && stream.soundingNotes.first?.onset == 1.2,
+           "a stale release cannot release a newer same-pitch note")
+    let unrelated = stream.applyDecoded(note(60, 3.0, 0.5), kind: .released)
+    expect(unrelated.isEmpty && stream.soundingNotes.count == 1,
+           "an unrelated later offset cannot release the active attack")
+
+    // A decoded strike outside the jitter radius is a real re-attack, not a
+    // refinement that silently swallows the repeated key.
+    stream = LiveNoteStream(options: options)
+    _ = stream.applyDecoded(note(60, 1.0), kind: .struck)
+    let decodedRepeat = stream.applyDecoded(note(60, 1.1), kind: .struck)
+    expect(kinds(decodedRepeat) == [.released, .struck],
+           "a decoded same-pitch re-attack releases and strikes explicitly")
+
+    // Expiry applies to guesses, not to confirmed notes; stop releases all.
+    stream = LiveNoteStream(options: options)
+    _ = stream.instantStrike(note(64, 2.0, 8.0), at: 10.0)
+    _ = stream.applyDecoded(note(64, 2.05), kind: .struck)
+    expect(stream.expire(at: 100.0).isEmpty && stream.soundingNotes.count == 1,
+           "provisional expiry never cuts off a confirmed note")
+    let stopped = stream.releaseAll()
+    expect(kinds(stopped) == [.released] && stream.soundingNotes.isEmpty,
+           "stopping capture releases every active note once")
 }
 
 if failures == 0 {

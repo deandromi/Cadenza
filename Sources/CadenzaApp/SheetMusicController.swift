@@ -27,6 +27,9 @@ final class SheetMusicController: NSObject {
     /// overlay card: there is no window of its own to close there.
     var onClose: (() -> Void)?
     private var lastDraft: CFAbsoluteTime = 0
+    /// A pending trailing redraw preserves the newest notes when a burst is
+    /// throttled, without engraving once per note.
+    private var trailingDraft: Task<Void, Never>?
     /// true until the player picks a tempo or meter themselves: the sheet
     /// follows what the performance argues for, not a default 4/4
     private var followsInference = true
@@ -96,8 +99,22 @@ final class SheetMusicController: NSObject {
         self.notes = notes
         if let pedals { self.pedalSpans = pedals }
         let now = CFAbsoluteTimeGetCurrent()
-        guard now - lastDraft > 0.25 else { return }
-        redraft()
+        let interval = 0.25
+        let elapsed = now - lastDraft
+        guard elapsed <= interval else {
+            trailingDraft?.cancel()
+            trailingDraft = nil
+            redraft()
+            return
+        }
+        guard trailingDraft == nil else { return }
+        let delay = max(0, interval - elapsed)
+        trailingDraft = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.trailingDraft = nil
+            self?.redraft()
+        }
     }
 
     func sessionEnded() {
@@ -143,6 +160,8 @@ final class SheetMusicController: NSObject {
     }
 
     private func redraft() {
+        trailingDraft?.cancel()
+        trailingDraft = nil
         lastDraft = CFAbsoluteTimeGetCurrent()
         if followsInference, notes.count >= 4 {
             options = SheetDraft.inferredOptions(notes: notes)

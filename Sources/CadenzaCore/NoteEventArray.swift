@@ -59,12 +59,13 @@ public enum RestruckKeys {
         // pitch -> index in `kept` of its most recent strike
         var last: [Int: Int] = [:]
         for note in notes.sorted(by: { ($0.onset, $0.pitch) < ($1.onset, $1.pitch) }) {
-            var note = note
             if let index = last[note.pitch] {
                 let held = kept[index]
                 let room = note.onset - held.onset
                 if held.duration > room {
-                    kept[index].duration = max(floor, room)
+                    let duration = max(floor, room)
+                    kept[index].duration = duration
+                    kept[index].keyDuration = min(kept[index].keyDuration, duration)
                 }
             }
             last[note.pitch] = kept.count

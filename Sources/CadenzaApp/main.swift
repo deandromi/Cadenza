@@ -79,6 +79,10 @@ if CommandLine.arguments.contains("--screen-shot") {
     SmokeMain.runScreenShot()
     exit(0)
 }
+if CommandLine.arguments.contains("--sync-probe") {
+    let passed = MainActor.assumeIsolated { SmokeMain.runSyncProbe() }
+    exit(passed ? 0 : 1)
+}
 if CommandLine.arguments.contains("--describe-latest") {
     @MainActor func go() { SmokeMain.runDescribeLatest() }
     MainActor.assumeIsolated { go() }
@@ -88,6 +92,12 @@ if CommandLine.arguments.contains("--record-probe") {
     @MainActor func go() { SmokeMain.runRecordProbe() }
     MainActor.assumeIsolated { go() }
     exit(0)
+}
+if CommandLine.arguments.contains("--tap-probe") {
+    exit(SmokeMain.runTapStateProbe() ? 0 : 1)
+}
+if CommandLine.arguments.contains("--merge-probe") {
+    exit(SmokeMain.runMergeProbe() ? 0 : 1)
 }
 if CommandLine.arguments.contains("--sessions-probe") {
     @MainActor func go() { SmokeMain.runSessionsProbe() }

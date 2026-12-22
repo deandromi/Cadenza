@@ -840,4 +840,51 @@ extension SmokeMain {
             exit(1)
         }
     }
+
+    /// Checks the app-only streaming invariants without a model or microphone.
+    static func runMergeProbe() -> Bool {
+        let plan = WindowPlan.standard
+        var merge = StreamingMerge(symbolCount: 3, plan: plan)
+        let first = WindowResult(
+            windowIndex: 0, beginSeconds: 0, edgeSeconds: 16,
+            events: [], lastP: [600, 0, 0]
+        )
+        _ = merge.absorb(first)
+        let anchor = merge.anchors[0]
+        let second = WindowResult(
+            windowIndex: 1, beginSeconds: 16, edgeSeconds: 32,
+            events: [], lastP: [0, 0, 0]
+        )
+        _ = merge.absorb(second)
+        var passed = anchor > 0 && merge.anchors[0] == anchor
+
+        let event = WindowResult.Event(
+            pitch: 60, velocity: 80, startFrame: 10, endFrame: 100,
+            onsetSeconds: 1, offsetSeconds: 2, hasOnset: true, hasOffset: false
+        )
+        let third = WindowResult(
+            windowIndex: 2, beginSeconds: 0, edgeSeconds: 16,
+            events: [event], lastP: [0, 0, 0]
+        )
+        let emissions = merge.absorb(third)
+        let struck = emissions.contains { emission in
+            if case .struck = emission.kind { return true }
+            return false
+        }
+        let failure = WindowResult(
+            windowIndex: 3, beginSeconds: 16, edgeSeconds: 32,
+            events: [], lastP: [0, 0, 0], isDecodeFailure: true
+        )
+        let failedFirst = merge.absorb(failure)
+        let failedSecond = merge.absorb(failure)
+        let failedEmissions = failedFirst + failedSecond
+        passed = passed && failedEmissions.isEmpty && merge.livePitches.contains(60)
+            && merge.hasLiveNote(endingAfter: 1.5)
+
+        let released = merge.releaseAll()
+        passed = passed && struck && released.count == 1 && merge.livePitches.isEmpty
+            && !merge.hasLiveNote(endingAfter: 1.5)
+        print(passed ? "merge-probe PASSED" : "merge-probe FAILED")
+        return passed
+    }
 }

@@ -306,7 +306,7 @@ final class PlaybackCoordinator {
                 self?.sentNotes += 1
                 self?.publisher.noteStruck(note)
                 self?.piano.noteOn(pitch: note.pitch, velocity: note.velocity)
-                self?.view?.noteStruck(note)
+                self?.view?.noteStruck(note, source: .playback)
                 self?.view?.setNoteCount(self?.sentNotes ?? 0)
                 let held = note
                 let heldFor = max(held.duration, 0.05) / speed
@@ -317,7 +317,7 @@ final class PlaybackCoordinator {
                     guard self?.task?.isCancelled == false else { return }
                     self?.publisher.noteReleased(held)
                     self?.piano.noteOff(pitch: held.pitch)
-                    self?.view?.noteReleased(held)
+                    self?.view?.noteReleased(held, source: .playback)
                 }
                 index += 1
             }

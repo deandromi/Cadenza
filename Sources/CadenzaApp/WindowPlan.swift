@@ -104,6 +104,24 @@ struct WindowResult: Sendable {
             self.hasOffset = hasOffset
             self.keyOffsetSeconds = min(keyOffsetSeconds ?? offsetSeconds, offsetSeconds)
         }
+
+        /// The same NoteEvent conversion for the merge and the live stream.
+        /// Keeping it here prevents the two paths from disagreeing about
+        /// onset clamping, key duration or pedal tails.
+        var note: NoteEvent {
+            let onset = max(onsetSeconds, 0)
+            let end = max(offsetSeconds, onset + 1e-8)
+            var note = NoteEvent(
+                pitch: pitch,
+                velocity: velocity,
+                onset: onset,
+                duration: end - onset
+            )
+            let decodedKeyDuration = max(0, min(note.duration, keyOffsetSeconds - onset))
+            note.keyDuration = min(note.duration,
+                                   max(WindowGeometry.minimumNoteDuration, decodedKeyDuration))
+            return note
+        }
     }
 
     let windowIndex: Int
@@ -116,4 +134,16 @@ struct WindowResult: Sendable {
     /// per symbol: end frame of the last interval whose offset was observed
     /// in this window, 0 when the symbol never ended here
     let lastP: [Int]
+    /// A transport failure, not evidence that the performance became silent.
+    let isDecodeFailure: Bool
+
+    init(windowIndex: Int, beginSeconds: Double, edgeSeconds: Double,
+         events: [Event], lastP: [Int], isDecodeFailure: Bool = false) {
+        self.windowIndex = windowIndex
+        self.beginSeconds = beginSeconds
+        self.edgeSeconds = edgeSeconds
+        self.events = events
+        self.lastP = lastP
+        self.isDecodeFailure = isDecodeFailure
+    }
 }

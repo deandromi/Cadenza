@@ -226,7 +226,24 @@ public final class InstantOnsetDetector {
     /// first. Frames are cut on the detector's own grid, so a caller may push
     /// buffers of any size, including one sample at a time.
     public func push(_ samples: [Float]) -> [Strike] {
+        push(samples, startingAt: fedSamples)
+    }
+
+    /// Feeds samples whose first sample is `startingAt` in the caller's
+    /// absolute stream. The live reader uses the ring's global index here, so
+    /// trimming or a stalled poll cannot shift strike timestamps relative to
+    /// decoded performance time. A discontinuity starts a fresh analysis
+    /// baseline rather than joining unrelated audio into one frame.
+    public func push(_ samples: [Float], startingAt: Int) -> [Strike] {
         guard !samples.isEmpty else { return [] }
+        if startingAt != fedSamples {
+            pending.removeAll()
+            fedSamples = startingAt
+            frames = [Analysed(magnitudes: [Float](repeating: 0, count: analyser.bins), power: 0)]
+            fluxHistory.removeAll()
+            pendingAttack = nil
+            lastStrike = -.infinity
+        }
         pending.append(contentsOf: samples)
         fedSamples += samples.count
         let window = options.windowSize
@@ -248,7 +265,7 @@ public final class InstantOnsetDetector {
     }
 
     public func push(_ samples: UnsafeBufferPointer<Float>) -> [Strike] {
-        push(Array(samples))
+        push(Array(samples), startingAt: fedSamples)
     }
 
     // MARK: one frame
@@ -400,7 +417,7 @@ public final class InstantOnsetDetector {
         // one frame cannot name a wash of energy; a struck string puts most of
         // its attack into a handful of partials of one note
         guard best.score >= options.minimumDominance * riseTotal else { return [] }
-        guard harmonics(in: magnitudes, pitch: best.pitch) >= options.minimumHarmonics else { return [] }
+        guard harmonics(in: magnitudes, pitch: best.pitch) >= requiredHarmonics(for: best.pitch) else { return [] }
         var chosen: [(pitch: Int, confidence: Double)] = [(best.pitch, 1)]
         var work = magnitudes
         damp(&work, pitch: best.pitch)
@@ -411,7 +428,7 @@ public final class InstantOnsetDetector {
             guard let next = round.first(where: { candidate in
                 let share = candidate.score / best.score
                 guard share >= options.voiceShare else { return false }
-                guard harmonics(in: work, pitch: candidate.pitch) >= options.minimumHarmonics else { return false }
+                guard harmonics(in: work, pitch: candidate.pitch) >= requiredHarmonics(for: candidate.pitch) else { return false }
                 let left = peaks[candidate.pitch - 1] ?? 0
                 let right = peaks[candidate.pitch + 1] ?? 0
                 guard candidate.score >= left, candidate.score >= right else { return false }
@@ -426,10 +443,27 @@ public final class InstantOnsetDetector {
         return chosen
     }
 
+    /// A high fundamental has fewer partials below the analysis ceiling. Keep
+    /// the strict three-partial rule where it is meaningful, but do not make
+    /// the top of the piano physically impossible to detect.
+    private func requiredHarmonics(for pitch: Int) -> Int {
+        let f0 = 440 * pow(2, (Double(pitch) - 69) / 12)
+        let ceiling = min(6000.0, rate / 2)
+        var available = 1
+        for harmonic in 2...options.harmonics {
+            if f0 * Double(harmonic) >= ceiling { break }
+            available += 1
+        }
+        return max(1, min(options.minimumHarmonics, available))
+    }
+
     /// Every pitch's harmonic sum over one spectrum, strongest first.
     private func scores(in spectrum: [Float]) -> [(pitch: Int, score: Float)] {
         let lowestBin = max(2, Int(55 / analyser.binWidth))
-        let highestBin = min(analyser.bins - 2, Int(2200 / analyser.binWidth))
+        // Fundamentals through the top of the supported range live above
+        // 2200 Hz. Use the same 6 kHz analysis ceiling as the rise spectrum;
+        // otherwise the highest piano keys can never be candidates.
+        let highestBin = min(analyser.bins - 2, Int(6000 / analyser.binWidth))
         var out: [(pitch: Int, score: Float)] = []
         out.reserveCapacity(options.highestPitch - options.lowestPitch + 1)
         for pitchNumber in options.lowestPitch...options.highestPitch {

@@ -36,10 +36,19 @@ public enum SemiCRFDecoder {
         symbolCount P: Int,
         forcedStartPos: [Int]? = nil
     ) -> [[FrameInterval]] {
+        guard Self.validGeometry(scoreCount: score.count, skipCount: skip.count, T: T, P: P) else {
+            return Array(repeating: [], count: max(0, P))
+        }
         var result: [[FrameInterval]] = Array(repeating: [], count: P)
         for p in 0..<P {
+            let start: Int
+            if let forcedStartPos, forcedStartPos.indices.contains(p) {
+                start = forcedStartPos[p]
+            } else {
+                start = 0
+            }
             result[p] = decodeSymbol(score: score, skip: skip, T: T, P: P, p: p,
-                                     start: forcedStartPos?[p] ?? 0)
+                                     start: start)
         }
         return result
     }
@@ -61,6 +70,8 @@ public enum SemiCRFDecoder {
         score: UnsafeBufferPointer<Float>, skip: UnsafeBufferPointer<Float>,
         T: Int, P: Int, p: Int, start: Int
     ) -> [FrameInterval] {
+        guard Self.validGeometry(scoreCount: score.count, skipCount: skip.count, T: T, P: P),
+              p >= 0, p < P else { return [] }
         var q = [Float](repeating: 0, count: T)
         var ptr = [Int](repeating: -1, count: T)
 
@@ -81,7 +92,7 @@ public enum SemiCRFDecoder {
         }
 
         var intervals: [FrameInterval] = []
-        var j = start
+        var j = max(0, min(start, T - 1))
         while j < T - 1 {
             if score[(j * T + j) * P + p] > 0 {
                 intervals.append(FrameInterval(start: j, end: j))
@@ -98,5 +109,17 @@ public enum SemiCRFDecoder {
             intervals.append(FrameInterval(start: T - 1, end: T - 1))
         }
         return intervals
+    }
+
+    /// Validates the tensor geometry before any worker indexes raw CoreML
+    /// memory. The multiplication checks also keep malformed metadata from
+    /// overflowing into a seemingly valid size.
+    private static func validGeometry(scoreCount: Int, skipCount: Int, T: Int, P: Int) -> Bool {
+        guard T > 0, P > 0, T <= Int.max / T else { return false }
+        let frameSquares = T * T
+        guard P <= Int.max / frameSquares else { return false }
+        let requiredScore = frameSquares * P
+        let requiredSkip = (T - 1) * P
+        return scoreCount >= requiredScore && skipCount >= requiredSkip
     }
 }

@@ -409,6 +409,78 @@ extension SmokeMain {
         print("overlay-shot: wrote /tmp/cadenza_\(name).png")
     }
 
+    /// Drives the home screen through overlapping producers and same-pitch
+    /// attacks without needing a microphone or a window. Run with --sync-probe.
+    @MainActor
+    static func runSyncProbe() -> Bool {
+        let screen = PracticeScreenView(
+            shell: PreviewShell(listening: true, exporting: true),
+            onSheetMusic: {}
+        )
+        var passed = true
+        func check(_ condition: Bool, _ label: String) {
+            if !condition {
+                passed = false
+                print("sync-probe FAILED: \(label)")
+            }
+        }
+        func note(_ onset: Double, duration: Double = 1.0) -> NoteEvent {
+            NoteEvent(pitch: 60, velocity: 80, onset: onset, duration: duration)
+        }
+
+        screen.sessionStarted()
+        screen.noteStruck(note(1.0))
+        screen.noteStruck(note(1.0), source: .playback)
+        check(screen.debugActiveNotes.count == 2 && screen.debugStaffNotes.count == 2,
+              "live and playback keep separate identities")
+        check(screen.debugLitPitches == [60], "one shared pitch lights one key")
+
+        screen.noteExtended(note(1.05, duration: 0.8))
+        check(screen.debugActiveNotes.count == 2 && screen.debugStaffNotes.count == 2,
+              "a refinement does not add a notehead")
+        check(screen.debugStaffNotes.contains {
+            $0.source == .transcription && abs($0.onset - 1.05) < 0.001 && !$0.released
+        }, "the refinement updates the original staff note")
+
+        screen.noteReleased(note(1.0), source: .playback)
+        check(screen.debugActiveNotes.count == 1 && screen.debugLitPitches == [60],
+              "a playback release cannot lift the live key")
+        check(screen.debugStaffNotes.contains {
+            $0.source == .transcription && !$0.released
+        } && screen.debugStaffNotes.contains {
+            $0.source == .playback && $0.released
+        }, "only the playback staff note is released")
+
+        screen.noteReleased(note(1.05, duration: 0.8))
+        check(screen.debugActiveNotes.isEmpty && screen.debugLitPitches.isEmpty,
+              "the refined live release clears the key")
+
+        screen.noteStruck(note(2.0), source: .playback)
+        screen.noteStruck(note(2.1), source: .playback)
+        screen.noteReleased(note(2.0), source: .playback)
+        check(screen.debugActiveNotes.count == 1 && screen.debugLitPitches == [60],
+              "an older same-source release leaves the newer attack active")
+        check(screen.debugStaffNotes.contains {
+            $0.source == .playback && abs($0.onset - 2.1) < 0.001 && !$0.released
+        } && screen.debugStaffNotes.contains {
+            $0.source == .playback && abs($0.onset - 2.0) < 0.001 && $0.released
+        }, "the staff releases the older onset, not the newer one")
+
+        screen.sessionStopped()
+        screen.sessionStarted()
+        screen.noteStruck(note(3.0))
+        screen.setTranscriptionSounding([])
+        check(screen.debugActiveNotes.isEmpty && screen.debugLitPitches.isEmpty,
+              "the engine snapshot clears a missed transcription release")
+        check(screen.debugStaffNotes.contains {
+            $0.source == .transcription && abs($0.onset - 3.0) < 0.001 && $0.released
+        }, "the snapshot also settles the orphaned staff note")
+
+        screen.sessionStopped()
+        print(passed ? "sync-probe PASSED" : "sync-probe FAILED")
+        return passed
+    }
+
     static func readF32(_ url: URL) -> [Float] {
         guard let data = try? Data(contentsOf: url) else { return [] }
         return data.withUnsafeBytes { buffer in
